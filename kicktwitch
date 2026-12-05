@@ -119,11 +119,25 @@ viewer-stream-tweaks.js text/javascript
         function findGear(video) {
             for (let el = video.parentElement; el && el !== document.body; el = el.parentElement) {
                 const gear = el.querySelector(gearSelector);
-                if (gear) return gear;
+                if (gear && gear.getClientRects().length) return gear;
+                if (kick) {
+                    const rect = video.getBoundingClientRect();
+                    const candidates = [...el.querySelectorAll('button[aria-haspopup="menu"],button:has(svg path[d^="M25.7,17.3"])')];
+                    const nearControls = candidates.filter(button => {
+                        if (button.closest('header,nav') || button.querySelector('img')) return false;
+                        if (/share|more actions|profile|account/i.test(button.getAttribute('aria-label') || '')) return false;
+                        const b = button.getBoundingClientRect();
+                        return b.width && b.height && b.left >= rect.left-2 && b.right <= rect.right+2 &&
+                            b.top >= rect.top-2 && b.bottom <= rect.bottom+3 &&
+                            (b.top >= rect.bottom-100 || button.querySelector('path[d^="M25.7,17.3"]'));
+                    });
+                    if (nearControls.length) return nearControls.sort((a,b) => b.getBoundingClientRect().right-a.getBoundingClientRect().right)[0];
+                }
                 if (el.tagName === 'MAIN') break;
             }
         }
         const qualityState = new WeakMap();
+        const retryCounts = new WeakMap();
         function score(text) {
             if (/\b(?:auto|audio)\b/i.test(text)) return -1;
             const m = text.match(/\b(\d{3,4})p\s*(\d{2,3})?/i);
@@ -138,13 +152,32 @@ viewer-stream-tweaks.js text/javascript
             qualityState.set(video, token);
             const active = () => video.isConnected && qualityState.get(video) === token &&
                 location.pathname + '|' + video.currentSrc === token;
+            function retry() {
+                if (!kick || !active()) return;
+                const previous = retryCounts.get(video);
+                const count = previous?.token === token ? previous.count : 0;
+                if (count >= 3) return;
+                retryCounts.set(video, {token, count:count+1});
+                setTimeout(() => {
+                    if (!active()) return;
+                    qualityState.delete(video);
+                    quality(video);
+                }, 2500*(count+1));
+            }
             let gear;
             for (let i = 0; i < 8 && active(); i++) {
+                if (kick && i % 3 === 0) {
+                    for (const type of ['mouseover','mousemove']) video.dispatchEvent(new MouseEvent(type,{bubbles:true}));
+                }
                 gear = findGear(video);
                 if (gear) break;
                 await wait(500);
             }
-            if (!active() || !gear || gear.getAttribute('aria-expanded') === 'true') return;
+            if (!active()) return;
+            if (!gear) { retry(); return; }
+            if (gear.getAttribute('aria-expanded') === 'true') return;
+            let selected = false;
+            let entered = false;
             let touched = false;
             const cancel = e => { if (e.isTrusted) touched = true; };
             document.addEventListener('pointerdown', cancel, true);
@@ -163,17 +196,22 @@ viewer-stream-tweaks.js text/javascript
                     if (!active() || touched) break;
                     // Only inspect the settings popup or the player's quality options.
                     const popup = document.getElementById(gear.getAttribute('aria-controls')) ||
-                        document.querySelector('[data-a-target="player-settings-menu"],.player-settings-menu,[role="menu"][data-state="open"]');
+                        document.querySelector('[data-a-target="player-settings-menu"],.player-settings-menu,[role="menu"][data-state="open"],[role="dialog"][data-vaul-drawer][data-state="open"]');
                     if (popup) ownMenu = popup;
                     const scope = popup || gear.closest('[data-a-target="video-player"],.video-player,#video-player') || gear.parentElement;
                     const items = [...scope.querySelectorAll('button,[role^="menuitem"],[role="radio"]')].filter(b => b.getClientRects().length);
-                    const ranked = items.map(b => [score(b.textContent), b]).filter(([s]) => s >= 0).sort((a,b) => b[0]-a[0]);
+                    const choices = items.filter(b => !b.matches(':disabled,[aria-disabled="true"],[data-disabled]') &&
+                        !/login required|log in|sign in|subscribers only|subscribe to/i.test(b.textContent) &&
+                        !/^quality/i.test(b.textContent.trim()));
+                    const ranked = choices.map(b => [score(b.textContent), b]).filter(([s]) => s >= 0).sort((a,b) => b[0]-a[0]);
                     if (ranked.length) {
-                        ranked[0][1].click();
+                        const best = ranked[0][1];
+                        if (best.getAttribute('aria-checked') !== 'true') best.click();
+                        selected = true;
                         break;
                     }
                     const entry = items.find(b => b.matches('[data-a-target="player-settings-menu-item-quality"]') || /^quality\b/i.test(b.textContent.trim()));
-                    if (entry && !entry.contains(gear)) entry.click();
+                    if (entry && !entered && !entry.contains(gear)) { entered = true; entry.click(); }
                 }
             } finally {
                 if (active() && !touched && (gear.getAttribute('aria-expanded') === 'true' ||
@@ -184,129 +222,72 @@ viewer-stream-tweaks.js text/javascript
                 }
                 document.removeEventListener('pointerdown', cancel, true);
                 document.removeEventListener('keydown', cancel, true);
+                if (!selected && !touched) retry();
             }
         }
         function installKickRewards() {
-            const buttons = 'button,[role="button"]';
-            const titles = /^(?:Daily Reward|Weekly Reward|Sunset Reward Case)$/i;
-            const action = /^(?:claim(?: now| (?:your )?(?:daily reward|weekly reward|sunset reward case|reward|case))?|open (?:reward )?case)$/i;
-            const header = /^claim your rewards?$/i;
-            const recent = new Map();
-            const label = el => (el.getAttribute('aria-label') || el.title || el.textContent || '').trim();
-            const usable = el => !el.matches(':disabled,[aria-disabled="true"]') && !!el.getClientRects().length;
-            function hit(el) {
-                const r = el.getBoundingClientRect();
-                const top = document.elementFromPoint(r.left + r.width/2, r.top + r.height/2);
-                return top && (el.contains(top) || top.contains(el));
-            }
-            function popup() {
-                for (const box of document.querySelectorAll('[role="dialog"],[aria-modal="true"],[data-radix-popper-content-wrapper],[data-state="open"]')) {
-                    if (box.getClientRects().length && /claim your rewards?/i.test(box.textContent) && box.querySelector('button')) return box;
+            const base = 'https://web.kick.com/api/v1/gamification/challenges';
+            const cadence = 90000;
+            const target = /^(daily reward(?: case)?|weekly reward(?: case)?|sunset reward case)$/i;
+            const completed = new Map();
+            let due = 0;
+            async function check() {
+                const stored = Number(localStorage.getItem('viewer-rewards-next-v2'));
+                if (Date.now() < Math.max(due, stored || 0)) return;
+                const cookie = document.cookie.match(/(?:^|;\s*)session_token=([^;]+)/);
+                if (!cookie) return;
+                function postpone(delay) {
+                    due = Date.now() + delay;
+                    localStorage.setItem('viewer-rewards-next-v2', String(due));
                 }
-                // Some Kick builds render the popup as a fixed panel without dialog roles.
-                const tree = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
-                    acceptNode: n => header.test(n.textContent.trim()) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT
-                });
-                let title;
-                while ((title = tree.nextNode())) {
-                    for (let el = title.parentElement; el && el !== document.body; el = el.parentElement) {
-                        if (el.getClientRects().length && /(?:Weekly Reward|Sunset Reward Case|Daily Reward)/i.test(el.innerText) &&
-                            el.querySelectorAll(buttons).length >= 2 && el.getBoundingClientRect().width < innerWidth * .98) return el;
+                postpone(cadence);
+                const headers = {Accept:'application/json', 'X-App-Platform':'web',
+                    Authorization:'Bearer ' + decodeURIComponent(cookie[1])};
+                async function request(path, post) {
+                    const response = await fetch(base + path, {
+                        method: post ? 'POST' : 'GET', credentials:'include', redirect:'error',
+                        cache:'no-store', signal:AbortSignal.timeout(12000),
+                        headers:post ? {...headers, 'Content-Type':'application/json'} : headers,
+                        body:post ? '{}' : undefined
+                    });
+                    if (response.status === 429) {
+                        const value = response.headers.get('Retry-After');
+                        const ms = Number(value) * 1000 || Date.parse(value) - Date.now();
+                        postpone(Math.max(cadence, ms || 300000));
+                        throw new Error('Rate limited');
                     }
+                    if (response.status === 401 || response.status === 403) {
+                        postpone(300000);
+                        throw new Error('Session unavailable');
+                    }
+                    return response;
                 }
-            }
-            function current(box) {
-                const tree = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
-                let n;
-                while ((n = tree.nextNode())) {
-                    if (titles.test(n.textContent.trim()) && hit(n.parentElement)) return n.textContent.trim().toLowerCase();
+                const response = await request('', false);
+                if (!response.ok) return;
+                const {data} = await response.json();
+                if (!Array.isArray(data)) return;
+                for (const item of data) {
+                    if (item?.status !== 'claimable' || !/^[\w-]+$/.test(String(item.id ?? ''))) continue;
+                    const names = [item.name,item.title,item.slug].filter(x => typeof x === 'string');
+                    if (!names.some(x => target.test(x.replace(/[-_]/g,' ').trim()))) continue;
+                    const expiry = Date.parse(item.window?.ends_at);
+                    if (Number.isFinite(expiry) && expiry <= Date.now()) continue;
+                    const accountWindow = item.id + '|' + (item.window?.ends_at || '');
+                    if (completed.get(accountWindow) > Date.now()) continue;
+                    const result = await request('/' + encodeURIComponent(item.id) + '/claim', true);
+                    if (result.ok) completed.set(accountWindow, Number.isFinite(expiry) ? expiry : Date.now()+cadence);
                 }
+                for (const [key,expiry] of completed) if (expiry <= Date.now()) completed.delete(key);
             }
-            function arrow(box, dir) {
-                const all = [...box.querySelectorAll(buttons)].filter(b => usable(b) && hit(b));
-                const words = dir === 1 ? /next|right/i : /previous|prev|left/i;
-                const named = all.find(b => words.test([label(b),b.getAttribute('data-testid'),
-                    b.querySelector('svg')?.getAttribute('class')].join(' ')));
-                if (named) return named;
-                const r = box.getBoundingClientRect();
-                return all.find(b => {
-                    if (label(b) || !b.querySelector('svg')) return false;
-                    const s = b.getBoundingClientRect();
-                    const y = (s.top + s.height/2 - r.top)/r.height;
-                    const x = (s.left + s.width/2 - r.left)/r.width;
-                    return y > .30 && y < .68 && (dir === 1 ? x > .86 : x < .14);
-                });
-            }
-            function opener() {
-                const candidates = document.querySelectorAll('header button, nav button,button[aria-label*="reward" i],button[title*="reward" i],button[data-testid*="reward" i]');
-                return [...candidates].find(b => usable(b) &&
-                    /^(?:(?:open|claim)(?: your)? )?(?:(?:daily|weekly|viewer) )?rewards?(?: button)?$/i.test(label(b).replace(/[-_]/g,' ')) ||
-                    usable(b) && /^(?:daily-|viewer-)?rewards?(?:-button|-trigger)?$/i.test(b.getAttribute('data-testid') || ''));
-            }
-            let busy = false;
-            async function visit() {
-                if (busy || !document.body || document.hidden) return;
-                busy = true;
-                let owned = false;
-                let interrupted = false;
-                const stop = e => { if (e.isTrusted) interrupted = true; };
-                document.addEventListener('pointerdown', stop, true);
-                document.addEventListener('keydown', stop, true);
+            async function tick() {
                 try {
-                    let box = popup();
-                    if (!box) {
-                        const trigger = opener();
-                        if (!trigger || document.querySelector('[aria-modal="true"]')) return;
-                        trigger.click();
-                        owned = true;
-                        for (let i=0; i<8 && !box && !interrupted; i++) {
-                            await wait(200);
-                            box = popup();
-                        }
-                    }
-                    if (!box) return;
-                    const visited = new Set();
-                    let dir = 1;
-                    for (let step=0; step<8 && !interrupted && !document.hidden; step++) {
-                        box = popup();
-                        if (!box) break;
-                        const name = current(box);
-                        if (!name) break;
-                        if (!visited.has(name)) {
-                            const claimButton = [...box.querySelectorAll(buttons)].find(b => usable(b) && hit(b) && action.test(label(b)));
-                            if (claimButton && Date.now() - (recent.get(name) || 0) > 30000) {
-                                recent.set(name, Date.now());
-                                claimButton.click();
-                                await wait(1200);
-                            }
-                            visited.add(name);
-                        }
-                        if (interrupted || visited.size === 3 || !box.isConnected) break;
-                        let nav = arrow(box,dir);
-                        if (!nav && dir === 1) { dir = -1; nav = arrow(box,dir); }
-                        if (!nav) break;
-                        nav.click();
-                        await wait(500);
-                        if (current(box) === name) {
-                            if (dir === -1) break;
-                            dir = -1;
-                        }
-                    }
-                } finally {
-                    if (owned && !interrupted) {
-                        const box = popup();
-                        const close = box && [...box.querySelectorAll(buttons)].find(b => /^close(?: dialog)?$/i.test(label(b)) && usable(b));
-                        if (close) close.click();
-                        else if (box) (box.querySelector(buttons) || box).dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
-                    }
-                    document.removeEventListener('pointerdown', stop, true);
-                    document.removeEventListener('keydown', stop, true);
-                    busy = false;
-                }
+                    if (navigator.locks) {
+                        await navigator.locks.request('viewer-kick-rewards-v2',{ifAvailable:true},lock => lock && check());
+                    } else await check();
+                } catch { /* Resume on the next scheduled check. */ }
+                setTimeout(tick, cadence);
             }
-            setTimeout(visit, 3500);
-            setInterval(visit, 90000);
-            document.addEventListener('visibilitychange', () => { if (!document.hidden) visit(); });
+            setTimeout(tick, 4500);
         }
         if (kick && window.top === window && location.hostname !== 'player.kick.com') installKickRewards();
         let pathname;
